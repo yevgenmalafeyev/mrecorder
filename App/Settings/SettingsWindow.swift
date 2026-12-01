@@ -38,8 +38,9 @@ struct SettingsView: View {
     @AppStorage(Settings.Keys.combinedHeight) private var combinedHeight = 2160
     @AppStorage(Settings.Keys.cameraMode) private var cameraMode = CameraMode.composited.rawValue
     @AppStorage(Settings.Keys.allowURLControl) private var allowURLControl = false
+    @AppStorage(Settings.Keys.aiProvider) private var aiProvider = AIProvider.claude.rawValue
+    @ObservedObject private var ai = AIProviders.shared
 
-    private let hasClaude = Tools.claude != nil
     private let hasWhisper = Tools.whisper != nil
     private let hasFFmpeg = Tools.ffmpeg != nil
 
@@ -53,6 +54,7 @@ struct SettingsView: View {
         }
         .padding(.top, 8)
         .frame(width: 560, height: 520)
+        .onAppear { ai.check() }
     }
 
     private var general: some View {
@@ -76,11 +78,13 @@ struct SettingsView: View {
                     .font(.caption).foregroundStyle(.secondary)
                 Picker("File name", selection: $namingMode) {
                     Text("Date and number (2026-11-25 001)").tag(NamingMode.dateCounter.rawValue)
-                    Text("Date, number and title from Claude").tag(NamingMode.claude.rawValue)
-                        .disabled(!hasClaude)
+                    Text("Date, number and title from AI").tag(NamingMode.ai.rawValue)
+                        .disabled(!ai.anyInstalled || ai.noneUsable)
                 }
-                if !hasClaude {
-                    missing("Claude CLI not found, so titles are not available.")
+                if !ai.anyInstalled {
+                    missing("Neither the Claude nor the Codex CLI was found, so titles are not available.")
+                } else if ai.noneUsable {
+                    missing("Neither Claude nor Codex works right now (see After Recording → AI), so titles are not available.")
                 }
             }
 
@@ -163,7 +167,7 @@ struct SettingsView: View {
                     .padding(.leading, 16)
                 if !hasFFmpeg { missing("ffmpeg not found; only the .srt file is saved. brew install ffmpeg") }
 
-                Toggle("Write a summary file (.md) with Claude", isOn: $summary)
+                Toggle("Write a summary file (.md) with AI", isOn: $summary)
                     .disabled(!transcribe)
                 Group {
                     Toggle("Short summary", isOn: $summaryShort)
@@ -173,12 +177,14 @@ struct SettingsView: View {
                 }
                 .disabled(!transcribe || !summary)
                 .padding(.leading, 16)
-                Text("Summaries and titles are made by your local Claude CLI, which sends the transcript to Claude using your account. With no speech, three screenshots are sent, and only when titles from Claude are on. The CLI runs without your Claude Code settings, hooks or connectors and without tools (it can only read its own screenshots), so text in a recording cannot make it act.")
-                    .font(.caption).foregroundStyle(.secondary)
             }
 
+            aiSection
+
             Section("Tools used") {
-                ForEach([("Transcription", "mlx_whisper"), ("Subtitles", "ffmpeg"), ("Summaries", "claude")], id: \.1) { label, name in
+                ForEach([("Transcription", "mlx_whisper"), ("Subtitles", "ffmpeg"),
+                         ("Summaries", (ai.effective ?? AIProvider(rawValue: aiProvider) ?? .claude).rawValue)],
+                        id: \.0) { label, name in
                     LabeledContent(label) {
                         Text(Tools.find(name).map { ($0.path as NSString).abbreviatingWithTildeInPath } ?? "not found")
                             .font(.caption.monospaced()).foregroundStyle(.secondary)
@@ -190,6 +196,60 @@ struct SettingsView: View {
             }
         }
         .formStyle(.grouped)
+    }
+
+    /// Which AI CLIs work, and which one is used.
+    private var aiSection: some View {
+        Section("AI for summaries and titles") {
+            ForEach(AIProvider.allCases) { p in
+                LabeledContent(p.name) { aiStatusView(p) }
+            }
+            if ai.ready.count > 1 {
+                Picker("Use", selection: $aiProvider) {
+                    ForEach(AIProvider.allCases) { Text($0.name).tag($0.rawValue) }
+                }
+                .pickerStyle(.segmented)
+            } else if let only = ai.effective {
+                Text("Using \(only.name), the one that works on this Mac.")
+                    .font(.caption).foregroundStyle(.secondary)
+            } else if ai.noneUsable {
+                missing("No AI CLI works, so there are no summaries or titles. Install Claude Code or Codex, log in, then check again.")
+            }
+            HStack {
+                Button("Check Again") { ai.check(force: true) }
+                    .disabled(ai.isChecking)
+                if ai.isChecking { ProgressView().controlSize(.small) }
+            }
+            Text("Each check sends a one-word request with your account. Summaries and titles are made by the local CLI with your own account: the transcript goes to Anthropic (Claude) or OpenAI (Codex). With no speech, three screenshots are sent, and only when titles from AI are on. Claude runs without your Claude Code settings, hooks or connectors and without tools (it can only read its own screenshots). Codex runs in a read-only sandbox without your MCP servers, web search or (on current versions) your config and shell tool. So text in a recording cannot make them act.")
+                .font(.caption).foregroundStyle(.secondary)
+        }
+    }
+
+    @ViewBuilder
+    private func aiStatusView(_ p: AIProvider) -> some View {
+        let s = ai.status[p] ?? .unknown
+        HStack(spacing: 6) {
+            switch s {
+            case .unknown, .checking:
+                ProgressView().controlSize(.small)
+                Text("Checking…").foregroundStyle(.secondary)
+            case .notInstalled:
+                Image(systemName: "minus.circle").foregroundStyle(.secondary)
+                Text("Not installed").foregroundStyle(.secondary)
+            case .notLoggedIn(let detail):
+                Image(systemName: "person.crop.circle.badge.exclamationmark").foregroundStyle(.orange)
+                Text("Not logged in. \(p.loginHint)").foregroundStyle(.orange).help(detail)
+            case .failed(let detail):
+                Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+                Text("Not working: \(detail)").foregroundStyle(.orange)
+                    .lineLimit(2).truncationMode(.tail).help(detail)
+            case .ready:
+                Image(systemName: "checkmark.circle.fill").foregroundStyle(.green)
+                Text("Ready")
+            }
+        }
+        .font(.callout)
+        .textSelection(.enabled)
     }
 
     private func missing(_ text: String) -> some View {

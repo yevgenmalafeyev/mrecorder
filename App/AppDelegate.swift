@@ -53,6 +53,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
         signal(SIGPIPE, SIG_IGN) // writing to a tool that already exited must not end the app
         Hotkeys.shared.handler = { [weak self] action in self?.handleHotkey(action) }
         Hotkeys.shared.register()
+        // Find out early which AI CLI works, so the first recording doesn't wait for it.
+        if Settings.summaryEnabled || Settings.namingMode == .ai {
+            Task { @MainActor in AIProviders.shared.check() }
+        }
 
         if !Permissions.screenGranted {
             log.info("Screen Recording not granted yet")

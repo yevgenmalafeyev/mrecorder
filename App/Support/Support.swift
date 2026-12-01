@@ -78,12 +78,14 @@ enum Settings {
     static var normalizeAudio: Bool { bool(Keys.normalizeAudio, default: false) }
     static var transcribe: Bool { bool(Keys.transcribe, default: true) }
     static var embedSubtitles: Bool { bool(Keys.embedSubtitles, default: true) }
-    /// Off by default: a summary sends the transcript to Claude.
+    /// Off by default: a summary sends the transcript to Claude or OpenAI.
     static var summaryEnabled: Bool { bool(Keys.summary, default: false) }
     static var summaryShort: Bool { bool(Keys.summaryShort, default: true) }
     static var summaryActions: Bool { bool(Keys.summaryActions, default: true) }
     static var summaryChapters: Bool { bool(Keys.summaryChapters, default: true) }
     static var summaryTranscript: Bool { bool(Keys.summaryTranscript, default: true) }
+    /// The AI CLI to use when both work. The other one is used when this one doesn't.
+    static var aiProvider: AIProvider { AIProvider(rawValue: d.string(forKey: Keys.aiProvider) ?? "") ?? .claude }
 
     /// "display" (one screen), "all" (all screens side by side / separately), or "window".
     static var sourceMode: String {
@@ -169,6 +171,7 @@ enum Settings {
         static let summaryActions = "summaryActions"
         static let summaryChapters = "summaryChapters"
         static let summaryTranscript = "summaryTranscript"
+        static let aiProvider = "aiProvider"
     }
 }
 
@@ -179,7 +182,8 @@ enum CameraMode: String, CaseIterable {
 
 enum NamingMode: String, CaseIterable {
     case dateCounter = "date"
-    case claude = "claude"
+    /// Title from the AI CLI (Claude or Codex). The stored value predates Codex support.
+    case ai = "claude"
 }
 
 // MARK: - Permissions

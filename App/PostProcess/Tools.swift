@@ -1,6 +1,6 @@
 import Foundation
 
-/// Locates and runs local command-line tools (claude, mlx_whisper, ffmpeg).
+/// Locates and runs local command-line tools (claude, codex, mlx_whisper, ffmpeg).
 /// A menu-bar app does not inherit the shell PATH, so common install locations are searched explicitly.
 enum Tools {
     static let searchPaths: [String] = {
@@ -31,7 +31,6 @@ enum Tools {
         return env
     }
 
-    static var claude: URL? { find("claude") }
     static var whisper: URL? { find("mlx_whisper") }
     static var ffmpeg: URL? { find("ffmpeg") }
 

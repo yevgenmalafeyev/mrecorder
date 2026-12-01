@@ -12,8 +12,10 @@ A small menu-bar screen recorder for macOS 15+, made for recording calls and dem
 - Optional after each recording:
   - on your Mac: even out the volume (EBU R128 loudness levelling of the mixed track),
   - on your Mac: subtitles with [mlx-whisper](https://github.com/ml-explore/mlx-examples/tree/main/whisper) (`.srt` + embedded track via ffmpeg),
-  - off by default, because it sends the transcript to Claude with your account: a summary and a descriptive
-    file name with the [Claude Code](https://claude.com/claude-code) CLI.
+  - off by default, because it sends the transcript to Anthropic or OpenAI with your account: a summary and a
+    descriptive file name with the [Claude Code](https://claude.com/claude-code) or
+    [Codex](https://github.com/openai/codex) CLI. The app checks which one is installed, logged in and really
+    answers; with both, you choose in Configuration → After Recording (Claude by default).
 - **Start Recording…** opens a setup window with your last choices preselected: pick a screen (shown in
   its real arrangement with a live preview), all screens, or a window (live previews with titles); turn system
   audio, the microphone and the camera on or off, place the camera, and choose the folder. Return starts;
@@ -50,8 +52,9 @@ make test     # unit tests of the timing, audio and layout logic
 ```
 
 Optional tools, found in `~/.local/bin` or `/opt/homebrew/bin`: `mlx_whisper` (`pipx install mlx-whisper`),
-`ffmpeg` (`brew install ffmpeg`), `claude` (Claude Code CLI). They are run as separate programs and are not
-part of this project. Summaries send the transcript to Claude using your own Claude account.
+`ffmpeg` (`brew install ffmpeg`), `claude` (Claude Code CLI) and/or `codex` (`brew install --cask codex`, then
+`codex login`). They are run as separate programs and are not part of this project. Summaries send the transcript
+to Anthropic or OpenAI using your own account.
 
 ## Credits
 
