@@ -128,30 +128,65 @@ final class AudioTrackWriter {
 }
 
 /// Writes one recording file: one video track plus Mix (enabled), System and Microphone audio tracks.
+/// Without video (`width`/`height` 0), the same audio tracks go into an AAC .m4a file.
 final class OutputWriter {
     let url: URL
     let fps: Int
     let width: Int
     let height: Int
     private let writer: AVAssetWriter
-    private let videoInput: AVAssetWriterInput
-    private let adaptor: AVAssetWriterInputPixelBufferAdaptor
+    private let videoInput: AVAssetWriterInput?
+    private let adaptor: AVAssetWriterInputPixelBufferAdaptor?
     let mixTrack: AudioTrackWriter
     let systemTrack: AudioTrackWriter
     let micTrack: AudioTrackWriter?
     private(set) var lastVideoIndex: Int64 = -1
 
-    init(url: URL, width: Int, height: Int, fps: Int, includeMic: Bool, format: VideoFormat) throws {
+    /// An audio-only file: the Mix, System and Microphone tracks, without video.
+    convenience init(audioOnlyURL url: URL, includeMic: Bool) throws {
+        try self.init(url: url, width: 0, height: 0, fps: 1, includeMic: includeMic, format: nil)
+    }
+
+    /// `format` nil: no video track, AAC audio in an .m4a file.
+    init(url: URL, width: Int, height: Int, fps: Int, includeMic: Bool, format: VideoFormat?) throws {
         self.url = url
         self.fps = fps
         self.width = width
         self.height = height
-        writer = try AVAssetWriter(outputURL: url, fileType: format.fileType)
+        writer = try AVAssetWriter(outputURL: url, fileType: format?.fileType ?? .m4a)
         writer.shouldOptimizeForNetworkUse = false
         // Crash safety: the file is written in fragments, so after a crash or power loss it still plays
         // up to the last few seconds. A normal finish turns it back into an ordinary file.
         writer.movieFragmentInterval = CMTime(seconds: 5, preferredTimescale: 600)
 
+        if let format {
+            (videoInput, adaptor) = Self.makeVideoInput(width: width, height: height, fps: fps, format: format)
+        } else {
+            (videoInput, adaptor) = (nil, nil)
+        }
+
+        let pcm = format?.pcmAudio ?? false
+        mixTrack = AudioTrackWriter(name: "Mix", channels: 2, bitrate: 160_000, enabled: true, pcm: pcm)
+        systemTrack = AudioTrackWriter(name: "System", channels: 2, bitrate: 160_000, enabled: false, pcm: pcm)
+        micTrack = includeMic ? AudioTrackWriter(name: "Microphone", channels: 1, bitrate: 96_000, enabled: false, pcm: pcm) : nil
+
+        for input in [videoInput, mixTrack.input, systemTrack.input, micTrack?.input].compactMap({ $0 }) {
+            guard writer.canAdd(input) else { throw RecorderError.writer("cannot add \(input.mediaType.rawValue) input") }
+            writer.add(input)
+        }
+        // Alternate group: players pick the Mix track; editors still see all three.
+        let audioInputs = [mixTrack.input, systemTrack.input] + [micTrack?.input].compactMap({ $0 })
+        let group = AVAssetWriterInputGroup(inputs: audioInputs, defaultInput: mixTrack.input)
+        if writer.canAdd(group) { writer.add(group) }
+
+        guard writer.startWriting() else {
+            throw RecorderError.writer(writer.error?.localizedDescription ?? "startWriting failed")
+        }
+        writer.startSession(atSourceTime: .zero)
+    }
+
+    private static func makeVideoInput(width: Int, height: Int, fps: Int,
+                                       format: VideoFormat) -> (AVAssetWriterInput, AVAssetWriterInputPixelBufferAdaptor) {
         // Bits per pixel: screen content compresses well. HEVC needs about half of H.264.
         let bpp = format == .h264 ? 0.07 : 0.04
         let bitrate = max(2_000_000, Int(Double(width * height * fps) * bpp))
@@ -172,38 +207,20 @@ final class OutputWriter {
             ],
             AVVideoCompressionPropertiesKey: compression,
         ]
-        videoInput = AVAssetWriterInput(mediaType: .video, outputSettings: video)
+        let videoInput = AVAssetWriterInput(mediaType: .video, outputSettings: video)
         videoInput.expectsMediaDataInRealTime = true
-        adaptor = AVAssetWriterInputPixelBufferAdaptor(assetWriterInput: videoInput, sourcePixelBufferAttributes: [
+        let adaptor = AVAssetWriterInputPixelBufferAdaptor(assetWriterInput: videoInput, sourcePixelBufferAttributes: [
             kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
             kCVPixelBufferWidthKey as String: width,
             kCVPixelBufferHeightKey as String: height,
             kCVPixelBufferIOSurfacePropertiesKey as String: [:],
             kCVPixelBufferMetalCompatibilityKey as String: true,
         ])
-
-        let pcm = format.pcmAudio
-        mixTrack = AudioTrackWriter(name: "Mix", channels: 2, bitrate: 160_000, enabled: true, pcm: pcm)
-        systemTrack = AudioTrackWriter(name: "System", channels: 2, bitrate: 160_000, enabled: false, pcm: pcm)
-        micTrack = includeMic ? AudioTrackWriter(name: "Microphone", channels: 1, bitrate: 96_000, enabled: false, pcm: pcm) : nil
-
-        for input in [videoInput, mixTrack.input, systemTrack.input] + [micTrack?.input].compactMap({ $0 }) {
-            guard writer.canAdd(input) else { throw RecorderError.writer("cannot add \(input.mediaType.rawValue) input") }
-            writer.add(input)
-        }
-        // Alternate group: players pick the Mix track; editors still see all three.
-        let audioInputs = [mixTrack.input, systemTrack.input] + [micTrack?.input].compactMap({ $0 })
-        let group = AVAssetWriterInputGroup(inputs: audioInputs, defaultInput: mixTrack.input)
-        if writer.canAdd(group) { writer.add(group) }
-
-        guard writer.startWriting() else {
-            throw RecorderError.writer(writer.error?.localizedDescription ?? "startWriting failed")
-        }
-        writer.startSession(atSourceTime: .zero)
+        return (videoInput, adaptor)
     }
 
     /// Pool for composited frames (available once writing has started).
-    var pixelBufferPool: CVPixelBufferPool? { adaptor.pixelBufferPool }
+    var pixelBufferPool: CVPixelBufferPool? { adaptor?.pixelBufferPool }
 
     var audioTracks: [AudioTrackWriter] { [mixTrack, systemTrack] + [micTrack].compactMap { $0 } }
 
@@ -212,7 +229,7 @@ final class OutputWriter {
     /// Appends a frame at output index `index`. Returns false if the encoder was busy (frame skipped).
     @discardableResult
     func appendVideo(_ pixelBuffer: CVPixelBuffer, index: Int64) -> Bool {
-        guard index > lastVideoIndex, writer.status == .writing else { return false }
+        guard let videoInput, let adaptor, index > lastVideoIndex, writer.status == .writing else { return false }
         guard videoInput.isReadyForMoreMediaData else { return false }
         let pts = CMTime(value: index, timescale: CMTimeScale(fps))
         if adaptor.append(pixelBuffer, withPresentationTime: pts) {
@@ -224,7 +241,7 @@ final class OutputWriter {
     }
 
     func finish(endSeconds: Double) async throws {
-        videoInput.markAsFinished()
+        videoInput?.markAsFinished()
         for t in audioTracks { t.input.markAsFinished() }
         writer.endSession(atSourceTime: CMTime(seconds: endSeconds, preferredTimescale: 600))
         await writer.finishWriting()
@@ -244,6 +261,7 @@ enum RecorderError: LocalizedError {
     case windowClosed
     case stoppedBySystem
     case lowDisk
+    case nothingToRecord
     case capture(String)
 
     var errorDescription: String? {
@@ -255,6 +273,7 @@ enum RecorderError: LocalizedError {
         case .lowDisk: return "Less than 2 GB of disk space is free, so recording was stopped or not started. Free some space, choose another folder, or lower the resolution."
         case .windowClosed: return "The recorded window was closed. The recording up to that moment has been saved."
         case .stoppedBySystem: return "Recording was stopped from the macOS menu bar. The recording has been saved."
+        case .nothingToRecord: return "Both the microphone and system audio are off, so a recording without video would be silent. Choose a microphone or turn on system audio."
         case .capture(let s): return "Capture failed: \(s)"
         }
     }

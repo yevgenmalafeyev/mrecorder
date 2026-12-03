@@ -124,7 +124,7 @@ Own submenu from `SCShareableContent` (on-screen, layer 0, titled, > 100 px, "Ap
 
 ### 3.8 Robustness
 
-Prevent display sleep while recording; display unplugged / stream error → stop and finalize, notify; stop below 2 GB free disk; stop order: freeze stop time, flush audio, finish inputs, finish writing, stop streams.
+Prevent display sleep while recording; display unplugged → keep recording on a remaining display (or black if all remaining ones are already recorded) and show an info message; other stream errors → stop and finalize, notify; stop below 2 GB free disk; stop order: freeze stop time, flush audio, finish inputs, finish writing, stop streams.
 
 ## 4. Resolution, memory, CPU, file size (estimates)
 

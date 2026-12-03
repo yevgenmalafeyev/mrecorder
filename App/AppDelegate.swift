@@ -106,7 +106,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
         journalClear()
         for e in entries {
             guard let base = e["base"] as? String, let files = e["files"] as? [String] else { continue }
-            // Only recordings this app writes: in the save folder, named after the recording, .mp4 or .mov.
+            // Only recordings this app writes: in the save folder, named after the recording, .mp4, .mov or .m4a.
             let folder = Settings.saveFolder.standardizedFileURL.path
             let baseURL = URL(fileURLWithPath: base).standardizedFileURL
             guard baseURL.deletingLastPathComponent().path == folder else {
@@ -116,7 +116,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
             let urls = files.map { URL(fileURLWithPath: $0).standardizedFileURL }.filter {
                 $0.deletingLastPathComponent().path == folder
                     && $0.lastPathComponent.hasPrefix(baseURL.lastPathComponent)
-                    && ["mp4", "mov"].contains($0.pathExtension.lowercased())
+                    && ["mp4", "mov", "m4a"].contains($0.pathExtension.lowercased())
                     && (try? $0.resourceValues(forKeys: [.isRegularFileKey]))?.isRegularFile == true // not a link
             }
             Task { @MainActor in
@@ -211,8 +211,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
             button.title = " …"
         case .recording:
             let paused = session?.isPaused ?? false
-            button.image = NSImage(systemSymbolName: paused ? "pause.circle.fill" : "record.circle.fill",
-                                   accessibilityDescription: paused ? "Paused" : "Recording")
+            let audioOnly = session?.request.audioOnly == true
+            button.image = NSImage(systemSymbolName: paused ? "pause.circle.fill" : audioOnly ? "waveform.circle.fill" : "record.circle.fill",
+                                   accessibilityDescription: paused ? "Paused" : audioOnly ? "Recording audio" : "Recording")
             button.contentTintColor = paused ? .systemOrange : .systemRed
             button.font = .monospacedDigitSystemFont(ofSize: NSFont.systemFontSize, weight: .regular)
             refreshElapsed()
@@ -260,6 +261,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
         switch state {
         case .idle:
             menu.addItem(item("Start Recording…", #selector(showSetup), enabled: Permissions.screenGranted, shortcut: .start))
+            // Calls where nothing is shared: system audio and microphone only, with the choices made last time.
+            menu.addItem(item("Start Recording (No Video)", #selector(startAudioRecording), enabled: Permissions.screenGranted))
         case .starting:
             menu.addItem(item("Starting…", nil, enabled: false))
         case .recording:
@@ -585,16 +588,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
         return String(format: "%@ %03d", day, (used.max() ?? 0) + 1)
     }
 
-    @objc private func startRecording() {
+    @objc private func startAudioRecording() { startRecording(audioOnly: true) }
+
+    /// `audioOnly`: system audio and microphone into one .m4a file, without screen or camera.
+    private func startRecording(audioOnly: Bool = false) {
         guard state == .idle else { return }
         var mic = Devices.selectedMicrophone()
         if mic != nil, Permissions.micStatus != .authorized {
             if Permissions.micStatus == .notDetermined {
-                Permissions.requestMic { [weak self] _ in self?.startRecording() }
+                Permissions.requestMic { [weak self] _ in self?.startRecording(audioOnly: audioOnly) }
                 return
             }
             mic = nil
             log.info("Microphone permission denied; recording without microphone")
+        }
+        if audioOnly, mic == nil, !Settings.systemAudio {
+            showError(RecorderError.nothingToRecord)
+            return
         }
 
         let folder = Settings.saveFolder
@@ -607,18 +617,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
         let baseURL = folder.appendingPathComponent(Self.nextBaseName(in: folder))
 
         let target: CaptureTarget
-        switch Settings.sourceMode {
-        case "all":
-            target = .displays(Devices.displaysLeftToRight())
-        case "window":
-            guard let w = Settings.selectedWindow else {
-                showError(RecorderError.noWindow)
-                return
+        if audioOnly {
+            target = .displays([]) // not captured
+        } else {
+            switch Settings.sourceMode {
+            case "all":
+                target = .displays(Devices.displaysLeftToRight())
+            case "window":
+                guard let w = Settings.selectedWindow else {
+                    showError(RecorderError.noWindow)
+                    return
+                }
+                target = .window(w.id)
+            default:
+                let id = Settings.displayID == 0 ? CGMainDisplayID() : Settings.displayID
+                target = .displays([Devices.displaysLeftToRight().contains(id) ? id : CGMainDisplayID()])
             }
-            target = .window(w.id)
-        default:
-            let id = Settings.displayID == 0 ? CGMainDisplayID() : Settings.displayID
-            target = .displays([Devices.displaysLeftToRight().contains(id) ? id : CGMainDisplayID()])
         }
         if let free = Self.freeSpace(at: folder), free < 2_000_000_000 {
             showError(RecorderError.lowDisk)
@@ -626,12 +640,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
         }
 
         var overlay = Settings.overlay
-        if overlay.enabled, Permissions.cameraStatus != .authorized { overlay.enabled = false }
+        if overlay.enabled, Permissions.cameraStatus != .authorized || audioOnly { overlay.enabled = false }
 
         // Bubble mode: put the bubble on screen first so its window can be included in the capture.
         // Window recordings can't see the bubble, so they always draw the camera into the video.
         var ownWindows: [CGWindowID] = []
-        if Settings.cameraMode == .bubble, case .displays(let ids) = target {
+        if !audioOnly, Settings.cameraMode == .bubble, case .displays(let ids) = target {
             bubble.show(config: overlay, deviceID: Settings.cameraDeviceID, displays: ids)
             bubbleDisplays = ids
             if let id = bubble.windowID { ownWindows = [id] }
@@ -641,7 +655,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
             target: target, multiOutput: Settings.multiOutput, microphone: mic, systemAudio: Settings.systemAudio,
             fps: Settings.fps,
             maxShortSide: Settings.maxShortSide, format: Settings.videoFormat, showCursor: Settings.showCursor,
-            includeOwnWindows: ownWindows, combinedHeight: Settings.combinedHeight, baseURL: baseURL
+            includeOwnWindows: ownWindows, combinedHeight: Settings.combinedHeight, baseURL: baseURL,
+            audioOnly: audioOnly
         )
         let session = RecordingSession(request: request)
         session.onFailure = { [weak self] error in
@@ -655,6 +670,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
                 self.showError(error)
             }
         }
+        session.onDisplaySwitch = { [weak self] change in
+            guard let self, self.state == .recording else { return }
+            // The camera bubble follows: it is drawn on the recorded display it belongs to.
+            if var displays = self.bubbleDisplays, let i = displays.firstIndex(of: change.lost) {
+                if let new = change.replacement { displays[i] = new }
+                self.bubbleDisplays = displays
+                self.bubble.update(config: Settings.overlay, deviceID: Settings.cameraDeviceID, displays: displays)
+            }
+            if let name = change.replacementName {
+                self.showInfo("Recording switched to another display",
+                              "“\(change.lostName)” was disconnected. Recording continues on “\(name)” without interruption.")
+            } else {
+                self.showInfo("A recorded display was disconnected",
+                              "“\(change.lostName)” was disconnected. Recording continues on the other displays; its part of the video stays black.")
+            }
+        }
         self.session = session
         state = .starting
         if bubbleDisplays == nil {
@@ -665,8 +696,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
             do {
                 try await session.start()
                 journal(add: session)
+                // An audio recording lets the display sleep, but not the Mac.
                 sleepActivity = ProcessInfo.processInfo.beginActivity(
-                    options: [.idleDisplaySleepDisabled, .userInitiated], reason: "Screen recording"
+                    options: audioOnly ? .userInitiated : [.idleDisplaySleepDisabled, .userInitiated],
+                    reason: audioOnly ? "Audio recording" : "Screen recording"
                 )
                 state = .recording
                 startDiskWatch(folder: folder)
@@ -753,6 +786,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
     func userNotificationCenter(_ center: UNUserNotificationCenter, willPresent notification: UNNotification,
                                 withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void) {
         completionHandler([.banner])
+    }
+
+    /// An information message that does not block the app: recording and the menu keep working while it is shown.
+    private var infoAlert: NSAlert?
+    private func showInfo(_ title: String, _ text: String) {
+        log.notice("\(title, privacy: .public)")
+        infoAlert?.window.orderOut(nil)
+        let alert = NSAlert()
+        alert.alertStyle = .informational
+        alert.messageText = title
+        alert.informativeText = text
+        let ok = alert.addButton(withTitle: "OK")
+        ok.target = self
+        ok.action = #selector(closeInfo)
+        alert.layout()
+        alert.window.level = .floating
+        alert.window.center()
+        infoAlert = alert
+        NSApp.activate(ignoringOtherApps: true)
+        alert.window.makeKeyAndOrderFront(nil)
+    }
+
+    @objc private func closeInfo() {
+        infoAlert?.window.orderOut(nil)
+        infoAlert = nil
     }
 
     private func showError(_ error: Error) {

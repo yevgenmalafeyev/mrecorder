@@ -53,7 +53,7 @@ enum AudioNormalizer {
     static func apply(_ plan: NormalizePlan, to url: URL) async throws {
         let asset = AVURLAsset(url: url)
         let l = try await layout(of: asset)
-        let fileType: AVFileType = url.pathExtension.lowercased() == "mov" ? .mov : .mp4
+        let fileType: AVFileType = ["mov": .mov, "m4a": .m4a][url.pathExtension.lowercased()] ?? .mp4
         let tmp = url.deletingLastPathComponent()
             .appendingPathComponent("." + url.deletingPathExtension().lastPathComponent + " levelling." + url.pathExtension)
         try? FileManager.default.removeItem(at: tmp)

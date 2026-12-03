@@ -3,6 +3,8 @@
 A small menu-bar screen recorder for macOS 15+, made for recording calls and demos.
 
 - Record one screen, all screens (one combined video, separate files, or both), or a single window.
+  Unplugging a recorded monitor does not stop the recording: it continues on a screen that is still there
+  (usually the laptop's own), and a message says so.
 - System audio (every app, including the other people on Zoom / Meet / Jitsi calls) plus your microphone:
   a mixed track that players use, and separate System and Microphone tracks for editing.
 - Camera overlay, round or rectangular, in any corner: drawn into the video, or as a floating bubble on screen.
@@ -20,6 +22,9 @@ A small menu-bar screen recorder for macOS 15+, made for recording calls and dem
   its real arrangement with a live preview), all screens, or a window (live previews with titles); turn system
   audio, the microphone and the camera on or off, place the camera, and choose the folder. Return starts;
   double-clicking a preview starts right away.
+- **Start Recording (No Video)** records only system audio and the microphone (as last chosen) into one `.m4a`
+  file with the same Mix, System and Microphone tracks: for calls where nothing is shared. Levelling,
+  subtitles, summary and naming work as for videos.
 - Global keyboard shortcuts, changeable in Configuration → Shortcuts: ⌃⌥⌘R start (press again in the setup
   window to start), ⌃⌥⌘P pause / resume, ⌃⌥⌘S stop, ⌃⌥⌘M mute / unmute the microphone, ⌃⌥⌘C camera on / off.
 - Scriptable: `mrecorder://start`, `new` (setup window), `stop`, `toggle`, `pause`, `resume`, `mute`, `settings`,

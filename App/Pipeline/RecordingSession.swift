@@ -39,6 +39,7 @@ enum MultiDisplayOutput: String, CaseIterable {
 }
 
 struct RecordingRequest {
+    /// What to capture; ignored when `audioOnly`.
     let target: CaptureTarget
     let multiOutput: MultiDisplayOutput
     let microphone: AVCaptureDevice?
@@ -54,9 +55,11 @@ struct RecordingRequest {
     let combinedHeight: Int
     /// Folder and base name without extension, e.g. ".../2026-11-25 001".
     let baseURL: URL
+    /// Only system audio and microphone, into one .m4a file: no screen, no camera.
+    var audioOnly = false
 }
 
-/// Records displays or a window, system audio and microphone into one or more files.
+/// Records displays or a window, system audio and microphone into one or more files (or only the audio, into one .m4a).
 ///
 /// Timing model: the anchor is the capture time at which every source has delivered a frame.
 /// Video frame k is written at k/fps and shows, per source, the newest frame captured at or before
@@ -69,13 +72,17 @@ final class RecordingSession: NSObject, SCStreamOutput, SCStreamDelegate, @unche
         let name: String
         let captureSize: CGSize
         let isWindow: Bool
+        /// The display captured now (nil for a window, or for a display that was lost with nothing to replace it).
+        /// Can change during recording; written on the video queue.
+        var displayID: CGDirectDisplayID?
         var stream: SCStream?
         var ring = FrameRing()
         var firstFrameTime: Double?
-        init(name: String, captureSize: CGSize, isWindow: Bool) {
+        init(name: String, captureSize: CGSize, isWindow: Bool, displayID: CGDirectDisplayID?) {
             self.name = name
             self.captureSize = captureSize
             self.isWindow = isWindow
+            self.displayID = displayID
         }
     }
 
@@ -97,7 +104,14 @@ final class RecordingSession: NSObject, SCStreamOutput, SCStreamDelegate, @unche
     private var outputs: [Output] = []
     /// Files being written, main file first (known once `start()` has created the writers).
     var outputURLs: [URL] { outputs.map(\.writer.url) }
-    private var audioStream: SCStream?
+    private let audioStream = Locked<SCStream?>(nil)
+    /// The display the audio stream is attached to.
+    private let audioDisplayID = Locked<CGDirectDisplayID?>(nil)
+    /// Set when `stop()` begins, so a display switch still in progress does not leave a stream running.
+    private let stopRequested = Locked(false)
+    /// Display switches run one at a time, on the main actor.
+    @MainActor private var recoveryChain: Task<Void, Never>?
+    @MainActor private var recoveries = 0
 
     /// Video delay: frame k is produced once its time is this far in the past,
     /// so frames still in flight from ScreenCaptureKit are not missed.
@@ -126,8 +140,20 @@ final class RecordingSession: NSObject, SCStreamOutput, SCStreamDelegate, @unche
     private var audioTimer: DispatchSourceTimer?
     private var stopping = false
 
-    /// Called on the main queue if capture stops unexpectedly (display unplugged, window closed).
+    /// Called on the main queue if capture stops unexpectedly (window closed, capture error).
     var onFailure: ((Error) -> Void)?
+
+    /// A recorded display went away (unplugged) and recording went on without stopping.
+    struct DisplaySwitch {
+        let lost: CGDirectDisplayID
+        let lostName: String
+        /// The display recorded in its place; nil if every remaining display is already recorded (its picture turns black).
+        let replacement: CGDirectDisplayID?
+        let replacementName: String?
+    }
+
+    /// Called on the main queue after a recorded display was replaced.
+    var onDisplaySwitch: ((DisplaySwitch) -> Void)?
 
     init(request: RecordingRequest) {
         self.request = request
@@ -160,6 +186,7 @@ final class RecordingSession: NSObject, SCStreamOutput, SCStreamDelegate, @unche
 
     /// Applies camera overlay settings immediately; starts or stops the camera as needed.
     func setOverlay(_ config: OverlayConfig, deviceID: String?) {
+        guard !request.audioOnly else { return } // nothing to draw the camera into
         let previous = overlay.get()
         overlay.set(config)
         if config.enabled {
@@ -190,25 +217,86 @@ final class RecordingSession: NSObject, SCStreamOutput, SCStreamDelegate, @unche
 
     private func startCapture() async throws {
         let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+        if request.audioOnly {
+            let w = try OutputWriter(audioOnlyURL: urlFor(suffix: nil, fileExtension: "m4a"),
+                                     includeMic: request.microphone != nil)
+            outputs.append(Output(writer: w, canvas: .zero, layers: [], drawsCamera: false))
+            log.notice("Output \(w.url.lastPathComponent, privacy: .public): audio only")
+        } else {
+            try setUpVideo(content: content)
+        }
+
+        guard let audioDisplay = Self.audioDisplay(in: content) else { throw RecorderError.noDisplay }
+        let aus = try makeAudioStream(display: audioDisplay)
+        audioStream.set(aus)
+
+        try await aus.startCapture()
+
+        if request.audioOnly {
+            // No frames to wait for: the recording starts now. Audio captured earlier falls before the anchor
+            // and is dropped by the aligners.
+            timeline.set(Timeline(anchor: hostNow()))
+        } else {
+            for s in sources { try await s.stream?.startCapture() }
+            try await waitForFirstFrames()
+        }
+        startTimers()
+    }
+
+    private static func audioDisplay(in content: SCShareableContent) -> SCDisplay? {
+        content.displays.first(where: { $0.displayID == CGMainDisplayID() }) ?? content.displays.first
+    }
+
+    /// Audio stream: system audio (all apps, incl. call participants) + microphone.
+    /// Audio is not display-scoped, so a tiny full-display stream hears everything.
+    private func makeAudioStream(display audioDisplay: SCDisplay) throws -> SCStream {
+        audioDisplayID.set(audioDisplay.displayID)
+        let acfg = SCStreamConfiguration()
+        // System audio that is not wanted is still dropped below; capturing stays on with a microphone.
+        acfg.capturesAudio = request.systemAudio || request.microphone != nil
+        acfg.sampleRate = Int(AudioInputConverter.sampleRate)
+        acfg.channelCount = 2
+        acfg.excludesCurrentProcessAudio = true
+        acfg.width = 2
+        acfg.height = 2
+        acfg.minimumFrameInterval = CMTime(value: 1, timescale: 1)
+        acfg.showsCursor = false
+        acfg.queueDepth = 3
+        if let mic = request.microphone {
+            acfg.captureMicrophone = true
+            acfg.microphoneCaptureDeviceID = mic.uniqueID
+        }
+        let aus = SCStream(filter: SCContentFilter(display: audioDisplay, excludingWindows: []), configuration: acfg, delegate: self)
+        if acfg.capturesAudio { try aus.addStreamOutput(self, type: .audio, sampleHandlerQueue: audioQueue) }
+        if request.microphone != nil {
+            try aus.addStreamOutput(self, type: .microphone, sampleHandlerQueue: audioQueue)
+        }
+        // SCStream renders (tiny) video regardless; take and drop it to avoid error logs.
+        try aus.addStreamOutput(discard, type: .screen, sampleHandlerQueue: discardQueue)
+        return aus
+    }
+
+    /// Screen sources, video output files and video streams (not started yet).
+    private func setUpVideo(content: SCShareableContent) throws {
         let me = content.applications.filter { $0.processID == ProcessInfo.processInfo.processIdentifier }
         let ownIncluded = content.windows.filter { request.includeOwnWindows.contains($0.windowID) }
         if ownIncluded.count != request.includeOwnWindows.count { log.error("Camera bubble window not found for capture") }
 
         // 1. Capture filters and native sizes
-        var filters: [(name: String, filter: SCContentFilter, native: CGSize, isWindow: Bool)] = []
+        var filters: [(name: String, filter: SCContentFilter, native: CGSize, isWindow: Bool, displayID: CGDirectDisplayID?)] = []
         switch request.target {
         case .displays(let ids):
             for id in ids {
                 guard let d = content.displays.first(where: { $0.displayID == id }) else { continue }
                 // Exclude this app's own windows (menus, alerts) from the recording.
                 let f = SCContentFilter(display: d, excludingApplications: me, exceptingWindows: ownIncluded)
-                filters.append((Devices.displayName(for: id), f, Self.pixelSize(f), false))
+                filters.append((Devices.displayName(for: id), f, Self.pixelSize(f), false, id))
             }
             guard !filters.isEmpty else { throw RecorderError.noDisplay }
         case .window(let id):
             guard let w = content.windows.first(where: { $0.windowID == id }) else { throw RecorderError.noWindow }
             let f = SCContentFilter(desktopIndependentWindow: w)
-            filters.append((w.owningApplication?.applicationName ?? "Window", f, Self.pixelSize(f), true))
+            filters.append((w.owningApplication?.applicationName ?? "Window", f, Self.pixelSize(f), true, nil))
         }
 
         // 2. Output plan
@@ -226,7 +314,8 @@ final class RecordingSession: NSObject, SCStreamOutput, SCStreamDelegate, @unche
                 : layout.slots[i].size
         }
         sources = filters.indices.map { i in
-            Source(name: filters[i].name, captureSize: captureSizes[i], isWindow: filters[i].isWindow)
+            Source(name: filters[i].name, captureSize: captureSizes[i], isWindow: filters[i].isWindow,
+                   displayID: filters[i].displayID)
         }
 
         let includeMic = request.microphone != nil
@@ -256,58 +345,34 @@ final class RecordingSession: NSObject, SCStreamOutput, SCStreamDelegate, @unche
 
         // 3. Video streams
         for (i, f) in filters.enumerated() {
-            let cfg = SCStreamConfiguration()
-            cfg.width = Int(captureSizes[i].width)
-            cfg.height = Int(captureSizes[i].height)
-            cfg.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(request.fps))
-            cfg.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
-            cfg.colorMatrix = CGDisplayStream.yCbCrMatrix_ITU_R_709_2
-            cfg.queueDepth = 8
-            cfg.showsCursor = request.showCursor
-            cfg.capturesAudio = false
-            if f.isWindow {
-                // Keep a resized window fully visible inside the fixed frame.
-                cfg.scalesToFit = true
-                cfg.preservesAspectRatio = true
-            }
-            let stream = SCStream(filter: f.filter, configuration: cfg, delegate: self)
+            let stream = SCStream(filter: f.filter, configuration: videoConfiguration(size: captureSizes[i], isWindow: f.isWindow),
+                                  delegate: self)
             try stream.addStreamOutput(self, type: .screen, sampleHandlerQueue: videoQueue)
             sources[i].stream = stream
             sourceIndex[ObjectIdentifier(stream)] = i
         }
+    }
 
-        // 4. Audio stream: system audio (all apps, incl. call participants) + microphone.
-        // Audio is not display-scoped, so a tiny full-display stream hears everything.
-        guard let audioDisplay = content.displays.first(where: { $0.displayID == CGMainDisplayID() }) ?? content.displays.first
-        else { throw RecorderError.noDisplay }
-        let acfg = SCStreamConfiguration()
-        // System audio that is not wanted is still dropped below; capturing stays on with a microphone.
-        acfg.capturesAudio = request.systemAudio || request.microphone != nil
-        acfg.sampleRate = Int(AudioInputConverter.sampleRate)
-        acfg.channelCount = 2
-        acfg.excludesCurrentProcessAudio = true
-        acfg.width = 2
-        acfg.height = 2
-        acfg.minimumFrameInterval = CMTime(value: 1, timescale: 1)
-        acfg.showsCursor = false
-        acfg.queueDepth = 3
-        if let mic = request.microphone {
-            acfg.captureMicrophone = true
-            acfg.microphoneCaptureDeviceID = mic.uniqueID
+    private func videoConfiguration(size: CGSize, isWindow: Bool) -> SCStreamConfiguration {
+        let cfg = SCStreamConfiguration()
+        cfg.width = Int(size.width)
+        cfg.height = Int(size.height)
+        cfg.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(request.fps))
+        cfg.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+        cfg.colorMatrix = CGDisplayStream.yCbCrMatrix_ITU_R_709_2
+        cfg.queueDepth = 8
+        cfg.showsCursor = request.showCursor
+        cfg.capturesAudio = false
+        if isWindow {
+            // Keep a resized window fully visible inside the fixed frame.
+            cfg.scalesToFit = true
+            cfg.preservesAspectRatio = true
         }
-        let aus = SCStream(filter: SCContentFilter(display: audioDisplay, excludingWindows: []), configuration: acfg, delegate: self)
-        if acfg.capturesAudio { try aus.addStreamOutput(self, type: .audio, sampleHandlerQueue: audioQueue) }
-        if request.microphone != nil {
-            try aus.addStreamOutput(self, type: .microphone, sampleHandlerQueue: audioQueue)
-        }
-        // SCStream renders (tiny) video regardless; take and drop it to avoid error logs.
-        try aus.addStreamOutput(discard, type: .screen, sampleHandlerQueue: discardQueue)
-        audioStream = aus
+        return cfg
+    }
 
-        try await aus.startCapture()
-        for s in sources { try await s.stream?.startCapture() }
-
-        // 5. Wait until every source delivered a frame (that sets the anchor), at most 3 s.
+    /// Waits until every source delivered a frame (that sets the anchor), at most 3 s.
+    private func waitForFirstFrames() async throws {
         let gotFrames = await withTaskGroup(of: Bool.self) { group in
             group.addTask {
                 await withCheckedContinuation { cont in
@@ -329,11 +394,9 @@ final class RecordingSession: NSObject, SCStreamOutput, SCStreamDelegate, @unche
         guard gotFrames else {
             throw RecorderError.noFrames
         }
-
-        startTimers()
     }
 
-    private func urlFor(suffix: String?) -> URL {
+    private func urlFor(suffix: String?, fileExtension: String? = nil) -> URL {
         let base = request.baseURL.lastPathComponent
         // Display names come from the monitor (EDID, AirPlay, virtual displays): keep them to one plain path component.
         let safe = suffix.map {
@@ -342,7 +405,7 @@ final class RecordingSession: NSObject, SCStreamOutput, SCStreamDelegate, @unche
                 .trimmingCharacters(in: CharacterSet(charactersIn: " ."))
         }
         let name = safe.map { $0.isEmpty ? base : "\(base) (\($0))" } ?? base
-        return request.baseURL.deletingLastPathComponent().appendingPathComponent(name + "." + request.format.fileExtension)
+        return request.baseURL.deletingLastPathComponent().appendingPathComponent(name + "." + (fileExtension ?? request.format.fileExtension))
     }
 
     private static func pixelSize(_ filter: SCContentFilter) -> CGSize {
@@ -352,11 +415,13 @@ final class RecordingSession: NSObject, SCStreamOutput, SCStreamDelegate, @unche
     }
 
     private func startTimers() {
-        let ft = DispatchSource.makeTimerSource(flags: .strict, queue: videoQueue)
-        ft.schedule(deadline: .now(), repeating: 1.0 / Double(request.fps) / 2, leeway: .milliseconds(1))
-        ft.setEventHandler { [weak self] in self?.videoTick(until: hostNow()) }
-        ft.resume()
-        frameTimer = ft
+        if !request.audioOnly {
+            let ft = DispatchSource.makeTimerSource(flags: .strict, queue: videoQueue)
+            ft.schedule(deadline: .now(), repeating: 1.0 / Double(request.fps) / 2, leeway: .milliseconds(1))
+            ft.setEventHandler { [weak self] in self?.videoTick(until: hostNow()) }
+            ft.resume()
+            frameTimer = ft
+        }
 
         let at = DispatchSource.makeTimerSource(queue: audioQueue)
         at.schedule(deadline: .now(), repeating: 0.05, leeway: .milliseconds(5))
@@ -369,6 +434,7 @@ final class RecordingSession: NSObject, SCStreamOutput, SCStreamDelegate, @unche
 
     /// Stops recording and finalizes all files. Returns the file URLs, main file first.
     func stop() async throws -> [URL] {
+        stopRequested.set(true)
         let stopHost = hostNow()
         guard let tl = timeline.get() else { throw RecorderError.noFrames }
         let endSeconds = tl.outputSecondsClamped(host: stopHost)
@@ -413,13 +479,14 @@ final class RecordingSession: NSObject, SCStreamOutput, SCStreamDelegate, @unche
         return urls
     }
 
+    /// Not on the video queue.
     private func stopStreams() async {
-        for s in sources {
-            if let st = s.stream { try? await st.stopCapture() }
-            s.stream = nil
+        let streams = videoQueue.sync {
+            defer { for s in sources { s.stream = nil } }
+            return sources.compactMap(\.stream)
         }
-        if let s = audioStream { try? await s.stopCapture() }
-        audioStream = nil
+        for st in streams { try? await st.stopCapture() }
+        if let s = audioStream.update({ s -> SCStream? in defer { s = nil }; return s }) { try? await s.stopCapture() }
     }
 
     // MARK: - Video
@@ -475,7 +542,7 @@ final class RecordingSession: NSObject, SCStreamOutput, SCStreamDelegate, @unche
 
     /// Writes every frame index whose time (plus the delay) has passed. Runs on the video queue.
     private func videoTick(until now: Double, maxIndex: Int64? = nil) {
-        guard let tl = timeline.get(), !outputs.isEmpty else { return }
+        guard !request.audioOnly, let tl = timeline.get(), !outputs.isEmpty else { return }
         // While paused, output time is frozen, so no new frames are produced.
         var target = FrameGrid.lastIndex(atOrBefore: tl.outputSecondsClamped(host: now - videoDelay), fps: request.fps)
         if let maxIndex { target = min(target, maxIndex) }
@@ -589,11 +656,128 @@ final class RecordingSession: NSObject, SCStreamOutput, SCStreamDelegate, @unche
         if ns.domain == SCStreamErrorDomain, ns.code == SCStreamError.Code.userStopped.rawValue {
             // Stopped from the system's screen-recording indicator in the menu bar: a normal stop.
             fail(RecorderError.stoppedBySystem)
-        } else if case .window = request.target {
-            fail(RecorderError.windowClosed)
-        } else {
-            fail(RecorderError.capture(error.localizedDescription))
+            return
         }
+        // A display that was unplugged stops its stream (and the audio stream, if that was the main display):
+        // recording goes on with a display that is still there.
+        DispatchQueue.main.async {
+            MainActor.assumeIsolated {
+                let previous = self.recoveryChain
+                self.recoveryChain = Task { @MainActor in
+                    await previous?.value
+                    await self.recover(stream, error: error)
+                }
+            }
+        }
+    }
+
+    // MARK: - Lost displays
+
+    @MainActor
+    private func recover(_ stream: SCStream, error: Error) async {
+        guard !stopRequested.get() else { return }
+        let captureError = RecorderError.capture(error.localizedDescription)
+        recoveries += 1
+        guard recoveries <= 20 else { return fail(captureError) } // something keeps failing: stop
+
+        if stream === audioStream.get() {
+            guard let lostID = audioDisplayID.get(), let content = await contentWithout(display: lostID),
+                  let display = Self.audioDisplay(in: content) else { return fail(captureError) }
+            do {
+                let aus = try makeAudioStream(display: display)
+                audioStream.set(aus)
+                try await aus.startCapture()
+                if stopRequested.get() { try? await aus.stopCapture() }
+                log.notice("Audio capture moved to display \(display.displayID)")
+            } catch {
+                fail(RecorderError.capture(error.localizedDescription))
+            }
+            return
+        }
+
+        let found = videoQueue.sync { () -> (Int, CGDirectDisplayID?)? in
+            sourceIndex[ObjectIdentifier(stream)].map { ($0, sources[$0].displayID) }
+        }
+        guard let (index, lostID) = found else { return } // a stream already replaced
+        guard let lostID else {
+            if case .window = request.target { return fail(RecorderError.windowClosed) }
+            return fail(captureError)
+        }
+        // Only a display that is really gone is replaced; any other error stops the recording as before.
+        guard let content = await contentWithout(display: lostID) else { return fail(captureError) }
+        let source = sources[index]
+        let recorded = Set(videoQueue.sync { sources.compactMap(\.displayID) })
+        let candidates = content.displays.filter { !recorded.contains($0.displayID) }
+        let replacement = candidates.first { $0.displayID == CGMainDisplayID() }
+            ?? candidates.first { CGDisplayIsBuiltin($0.displayID) != 0 }
+            ?? candidates.first
+
+        guard let replacement else {
+            // Every remaining display is recorded already: this display's picture turns black.
+            let black = Self.blackFrame()
+            videoQueue.sync {
+                sourceIndex[ObjectIdentifier(stream)] = nil
+                source.stream = nil
+                source.displayID = nil
+                if let black { source.ring.push(FrameRing.Frame(time: hostNow(), buffer: black, crop: nil)) }
+            }
+            log.notice("Display \(source.name, privacy: .public) lost; no other display to record in its place")
+            onDisplaySwitch?(DisplaySwitch(lost: lostID, lostName: source.name, replacement: nil, replacementName: nil))
+            return
+        }
+
+        let me = content.applications.filter { $0.processID == ProcessInfo.processInfo.processIdentifier }
+        let ownIncluded = content.windows.filter { request.includeOwnWindows.contains($0.windowID) }
+        let filter = SCContentFilter(display: replacement, excludingApplications: me, exceptingWindows: ownIncluded)
+        // Same frame size as before; a display of another shape is fitted inside it with black bars.
+        let fitted = CanvasLayout.aspectFit(Self.pixelSize(filter), in: CGRect(origin: .zero, size: source.captureSize))
+        let size = CGSize(width: max(2, FrameGrid.even(Double(fitted.width))), height: max(2, FrameGrid.even(Double(fitted.height))))
+        let newStream = SCStream(filter: filter, configuration: videoConfiguration(size: size, isWindow: false), delegate: self)
+        do {
+            try newStream.addStreamOutput(self, type: .screen, sampleHandlerQueue: videoQueue)
+            videoQueue.sync {
+                sourceIndex[ObjectIdentifier(stream)] = nil
+                sourceIndex[ObjectIdentifier(newStream)] = index
+                source.stream = newStream
+                source.displayID = replacement.displayID
+            }
+            try await newStream.startCapture()
+            if stopRequested.get() { try? await newStream.stopCapture() }
+        } catch {
+            return fail(RecorderError.capture(error.localizedDescription))
+        }
+        let name = Devices.displayName(for: replacement.displayID)
+        log.notice("Display \(source.name, privacy: .public) lost; now recording \(name, privacy: .public) at \(Int(size.width))x\(Int(size.height))")
+        onDisplaySwitch?(DisplaySwitch(lost: lostID, lostName: source.name, replacement: replacement.displayID, replacementName: name))
+    }
+
+    /// Shareable content once `display` is gone (it can take a moment after the stream stops); nil if it stays.
+    private func contentWithout(display id: CGDirectDisplayID) async -> SCShareableContent? {
+        for attempt in 0..<6 {
+            if attempt > 0 { try? await Task.sleep(for: .milliseconds(500)) }
+            guard let content = try? await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false),
+                  !content.displays.isEmpty else { continue }
+            if !content.displays.contains(where: { $0.displayID == id }) { return content }
+        }
+        return nil
+    }
+
+    /// A small black frame for a display that was lost with nothing to record in its place.
+    private static func blackFrame() -> CVPixelBuffer? {
+        var buffer: CVPixelBuffer?
+        let attrs = [kCVPixelBufferIOSurfacePropertiesKey: [:]] as CFDictionary
+        guard CVPixelBufferCreate(nil, 16, 16, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange, attrs, &buffer) == kCVReturnSuccess,
+              let buffer else { return nil }
+        CVPixelBufferLockBaseAddress(buffer, [])
+        defer { CVPixelBufferUnlockBaseAddress(buffer, []) }
+        for (plane, value) in [(0, Int32(16)), (1, Int32(128))] { // video-range black: Y 16, Cb/Cr 128
+            guard let base = CVPixelBufferGetBaseAddressOfPlane(buffer, plane) else { return nil }
+            memset(base, value, CVPixelBufferGetBytesPerRowOfPlane(buffer, plane) * CVPixelBufferGetHeightOfPlane(buffer, plane))
+        }
+        CVBufferSetAttachment(buffer, kCVImageBufferColorPrimariesKey, kCVImageBufferColorPrimaries_ITU_R_709_2, .shouldPropagate)
+        CVBufferSetAttachment(buffer, kCVImageBufferTransferFunctionKey, kCVImageBufferTransferFunction_ITU_R_709_2, .shouldPropagate)
+        CVBufferSetAttachment(buffer, kCVImageBufferYCbCrMatrixKey, kCVImageBufferYCbCrMatrix_ITU_R_709_2, .shouldPropagate)
+        return buffer
     }
 
     private let failureReported = Locked(false)
