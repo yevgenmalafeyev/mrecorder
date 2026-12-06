@@ -25,6 +25,10 @@ A small menu-bar screen recorder for macOS 15+, made for recording calls and dem
 - **Start Recording (No Video)** records only system audio and the microphone (as last chosen) into one `.m4a`
   file with the same Mix, System and Microphone tracks: for calls where nothing is shared. Levelling,
   subtitles, summary and naming work as for videos.
+- **Detach** (in the menu) replaces the menu-bar icon with a small floating panel: recording status and time,
+  buttons for start, stop, pause, mute and camera, and **…** for the full menu. Drag it anywhere, to any
+  display; it never takes keyboard focus and is not recorded. **Move to Tray** brings the menu-bar icon back.
+  The choice and the panel's position are kept across launches; opening the app again brings the panel forward.
 - Global keyboard shortcuts, changeable in Configuration → Shortcuts: ⌃⌥⌘R start (press again in the setup
   window to start), ⌃⌥⌘P pause / resume, ⌃⌥⌘S stop, ⌃⌥⌘M mute / unmute the microphone, ⌃⌥⌘C camera on / off.
 - Scriptable: `mrecorder://start`, `new` (setup window), `stop`, `toggle`, `pause`, `resume`, `mute`, `settings`,

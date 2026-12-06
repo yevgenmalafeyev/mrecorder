@@ -15,7 +15,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
     /// Base names of recordings recovered at launch, to word their notification.
     private var recoveredBases: Set<String> = []
     private var sleepActivity: NSObjectProtocol?
-    private var processingStatus: String?
+    private var processingStatus: String? { didSet { refreshPanel() } }
+    /// Replaces the menu-bar icon in detached mode.
+    private let controlPanel = ControlPanelController()
     private let bubble = BubbleController()
     /// Displays the bubble may sit on while a bubble-mode recording runs; nil when not in bubble mode.
     private var bubbleDisplays: [CGDirectDisplayID]?
@@ -38,6 +40,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
         menu.autoenablesItems = false
         statusItem.menu = menu
         updateStatusTitle()
+        setUpControlPanel()
 
         PostProcessor.shared.onStatus = { [weak self] text in self?.processingStatus = text }
         PostProcessor.shared.onFinished = { [weak self] url in
@@ -72,6 +75,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
         for n in names where n.hasPrefix("mrecorder-") {
             try? FileManager.default.removeItem(at: tmp.appendingPathComponent(n))
         }
+    }
+
+    /// Opening the app again (from Finder or Spotlight) brings back the detached panel, wherever it was.
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        if Settings.detached { controlPanel.show(state: panelState()) }
+        return false
     }
 
     /// Quitting (or logging out) while recording saves the recording first.
@@ -198,6 +207,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
     // MARK: - Status title
 
     private func updateStatusTitle() {
+        refreshPanel()
         guard let button = statusItem?.button else { return }
         switch state {
         case .idle:
@@ -232,6 +242,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
     }
 
     private func refreshElapsed() {
+        refreshPanel()
         guard state == .recording, let session, session.hasStarted, let button = statusItem.button else { return }
         let text = " " + Self.format(session.elapsed)
         if session.isMicMuted, let icon = NSImage(systemSymbolName: "mic.slash.fill", accessibilityDescription: "Microphone muted") {
@@ -255,7 +266,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
 
     // MARK: - Menu
 
-    func menuNeedsUpdate(_ menu: NSMenu) {
+    func menuNeedsUpdate(_ menu: NSMenu) { populate(menu) }
+
+    /// The menu-bar icon's menu, also shown by the "More" button of the detached panel.
+    private func populate(_ menu: NSMenu) {
         menu.removeAllItems()
 
         switch state {
@@ -420,6 +434,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
             menu.addItem(item("Show Last Recording", #selector(showLast)))
         }
         menu.addItem(.separator())
+        menu.addItem(Settings.detached ? item("Move to Tray", #selector(moveToTray)) : item("Detach", #selector(detach)))
+        menu.addItem(.separator())
         menu.addItem(item("Quit mRecorder", #selector(quit), key: "q", enabled: state == .idle))
     }
 
@@ -430,6 +446,90 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
         it.isEnabled = enabled
         if let shortcut { Settings.shortcut(for: shortcut)?.apply(to: it) }
         return it
+    }
+
+    // MARK: - Detached panel
+
+    private func setUpControlPanel() {
+        controlPanel.menuProvider = { [weak self] in
+            let menu = NSMenu()
+            menu.autoenablesItems = false
+            self?.populate(menu)
+            return menu
+        }
+        controlPanel.onMoveToTray = { [weak self] in self?.moveToTray() }
+        NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification,
+                                               object: nil, queue: .main) { [weak self] _ in
+            self?.controlPanel.ensureOnScreen()
+        }
+        statusItem.isVisible = !Settings.detached
+        if Settings.detached { controlPanel.show(state: panelState()) }
+    }
+
+    /// Hides the menu-bar icon; the app is then shown only in a small panel that can be dragged to any display.
+    @objc private func detach() {
+        let anchor = statusItem.button?.window?.frame
+        Settings.detached = true
+        statusItem.isVisible = false
+        controlPanel.show(state: panelState(), near: anchor)
+    }
+
+    @objc private func moveToTray() {
+        Settings.detached = false
+        controlPanel.hide()
+        statusItem.isVisible = true
+    }
+
+    private func refreshPanel() {
+        guard controlPanel.isVisible else { return }
+        controlPanel.update(panelState())
+    }
+
+    private func panelState() -> ControlPanelState {
+        typealias B = ControlPanelState.Button
+        let camOn = Settings.overlay.enabled
+        let camera = B(symbol: camOn ? "video.fill" : "video.slash", tooltip: camOn ? "Turn Camera Off" : "Turn Camera On",
+                       tint: camOn ? .controlAccentColor : nil) { [weak self] in self?.toggleCamera() }
+        var s: ControlPanelState
+        switch state {
+        case .idle:
+            let granted = Permissions.screenGranted
+            s = ControlPanelState(
+                symbol: "record.circle", tint: nil,
+                text: granted ? "Ready" : "Screen Recording not allowed",
+                buttons: [
+                    B(symbol: "record.circle", tooltip: "Start Recording…", tint: .systemRed, enabled: granted) { [weak self] in self?.showSetup() },
+                    B(symbol: "waveform", tooltip: "Start Recording (No Video)", enabled: granted) { [weak self] in self?.startAudioRecording() },
+                    camera,
+                ])
+        case .starting:
+            s = ControlPanelState(symbol: "record.circle", tint: nil, text: "Starting…", buttons: [])
+        case .recording:
+            let paused = session?.isPaused ?? false
+            let audioOnly = session?.request.audioOnly == true
+            let started = session?.hasStarted == true
+            let time = Self.format(session?.elapsed ?? 0)
+            var buttons = [
+                B(symbol: "stop.fill", tooltip: "Stop Recording", tint: .systemRed) { [weak self] in self?.stopRecording() },
+                B(symbol: paused ? "play.fill" : "pause.fill", tooltip: paused ? "Resume" : "Pause") { [weak self] in self?.togglePause() },
+            ]
+            if session?.request.microphone != nil {
+                let muted = session?.isMicMuted == true
+                buttons.append(B(symbol: muted ? "mic.slash.fill" : "mic.fill", tooltip: muted ? "Unmute Microphone" : "Mute Microphone",
+                                 tint: muted ? .systemOrange : nil) { [weak self] in self?.toggleMute() })
+            }
+            if !audioOnly { buttons.append(camera) }
+            s = ControlPanelState(
+                symbol: paused ? "pause.circle.fill" : audioOnly ? "waveform.circle.fill" : "record.circle.fill",
+                tint: paused ? .systemOrange : .systemRed,
+                text: !started ? "Starting…" : paused ? "Paused  \(time)" : (audioOnly ? "Recording audio  " : "Recording  ") + time,
+                muted: session?.isMicMuted == true,
+                buttons: buttons)
+        case .finalizing:
+            s = ControlPanelState(symbol: "hourglass", tint: nil, text: "Saving…", buttons: [])
+        }
+        s.detail = processingStatus.map { "Processing last recording: \($0)" }
+        return s
     }
 
     // MARK: - Shortcuts
@@ -511,6 +611,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
         var ov = Settings.overlay
         change(&ov)
         Settings.overlay = ov
+        refreshPanel()
         if let displays = bubbleDisplays {
             bubble.update(config: ov, deviceID: Settings.cameraDeviceID, displays: displays)
         } else {

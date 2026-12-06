@@ -135,6 +135,12 @@ enum Settings {
     /// mrecorder:// links may start, stop and change recordings. Off: a link only opens the New Recording window.
     static var allowURLControl: Bool { bool(Keys.allowURLControl, default: false) }
 
+    /// Controlled from a floating panel instead of the menu-bar icon.
+    static var detached: Bool {
+        get { d.bool(forKey: Keys.detached) }
+        set { d.set(newValue, forKey: Keys.detached) }
+    }
+
     /// Camera uniqueID; nil = system default camera.
     static var cameraDeviceID: String? {
         get { d.string(forKey: Keys.cameraDevice) }
@@ -151,6 +157,7 @@ enum Settings {
         static let combinedHeight = "combinedHeight"
         static let systemAudio = "systemAudio"
         static let allowURLControl = "allowURLControl"
+        static let detached = "detached"
 
         static let cameraOn = "cameraOn"
         static let cameraShape = "cameraShape"
